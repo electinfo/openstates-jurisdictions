@@ -13,6 +13,7 @@ Responsibilities:
 """
 
 import logging
+import os
 from pathlib import Path
 
 import polars as pl
@@ -100,6 +101,21 @@ class NoMatch(BaseModel):
     ] = []  # OCDids with no matching validation record or multiple matches
 
 
+_VALIDATION_CACHE: dict[tuple, pl.DataFrame] = {}
+
+
+def _validation_cache_key(*paths: str | None) -> tuple:
+    """Identity of the validation inputs: each path with its mtime and size (None if absent)."""
+    key = []
+    for p in paths:
+        try:
+            st = os.stat(p) if p else None
+        except OSError:
+            st = None
+        key.append((p, st.st_mtime_ns if st else None, st.st_size if st else None))
+    return tuple(key)
+
+
 class GeneratePipeline:
     """Orchestrator that coordinates Division and Jurisdiction generation.
 
@@ -148,9 +164,22 @@ class GeneratePipeline:
             set()
         )  # Track jurisdiction ocd_ids already created
 
-        # Load and normalize validation CSV (synchronously, cached for all run() calls)
-        self.validation_df: pl.DataFrame = self._load_validation_csv()
-        self.validation_df = self._normalize_validation_data()
+        # Load and normalize validation CSV. A run builds one GeneratePipeline per record
+        # with the same three files, so the normalized frame is cached per (path, mtime):
+        # re-reading ~72k rows and normalizing them row by row for every record dominated
+        # phase 3's runtime.
+        cache_key = _validation_cache_key(
+            self.validation_data_division_filepath,
+            self.validation_data_states_filepath,
+            self.validation_data_counties_filepath,
+        )
+        cached = _VALIDATION_CACHE.get(cache_key)
+        if cached is None:
+            self.validation_df: pl.DataFrame = self._load_validation_csv()
+            cached = self._normalize_validation_data()
+            _VALIDATION_CACHE.clear()
+            _VALIDATION_CACHE[cache_key] = cached
+        self.validation_df = cached
 
         logger.info(
             f"Pipeline initialized for OCDid: {self.data.ocdid.raw_ocdid}",
@@ -203,11 +232,11 @@ class GeneratePipeline:
             # stripping when the source CSV omits it.
             if "LSAD" in self.validation_df.columns:
                 name_expr = pl.struct(["NAMELSAD", "LSAD"]).map_elements(
-                    lambda row: namelsad_to_display_name(
-                        row["NAMELSAD"], row["LSAD"]
-                    ).lower()
-                    if row["NAMELSAD"]
-                    else "",
+                    lambda row: (
+                        namelsad_to_display_name(row["NAMELSAD"], row["LSAD"]).lower()
+                        if row["NAMELSAD"]
+                        else ""
+                    ),
                     return_dtype=pl.Utf8,
                 )
             else:
