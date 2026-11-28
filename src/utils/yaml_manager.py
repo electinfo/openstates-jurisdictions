@@ -21,6 +21,36 @@ from src.models.jurisdiction import Jurisdiction
 logger = logging.getLogger(__name__)
 
 
+# path -> ((mtime_ns, size), top-level ocdid or None). find_ocdid_paths runs for every
+# generated record and used to re-parse every YAML already written, which made phase 3
+# quadratic in the state's size; a file is now parsed again only after it changes.
+_OCDID_CACHE: dict[Path, tuple[tuple[int, int], str | None]] = {}
+
+
+def _file_ocdid(path: Path) -> str | None:
+    """Top-level ``ocdid`` of a YAML file (None if unreadable or absent), cached by mtime+size."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _OCDID_CACHE.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        logger.debug(
+            "Skipping unreadable YAML during OCDID search",
+            extra={"path": str(path), "error": str(exc)},
+        )
+        value = None
+    else:
+        value = data.get("ocdid") if isinstance(data, dict) else None
+    _OCDID_CACHE[path] = (stamp, value)
+    return value
+
+
 def find_ocdid_paths(ocdid: str, root: Path) -> list[Path]:
     """Every YAML beneath `root` whose top-level `ocdid` matches.
 
@@ -31,20 +61,7 @@ def find_ocdid_paths(ocdid: str, root: Path) -> list[Path]:
     if not root.exists():
         return []
 
-    matches: list[Path] = []
-    for path in root.rglob("*.yaml"):
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            logger.debug(
-                "Skipping unreadable YAML during OCDID search",
-                extra={"path": str(path), "error": str(exc)},
-            )
-            continue
-        if isinstance(data, dict) and data.get("ocdid") == ocdid:
-            matches.append(path)
-
-    return sorted(matches)
+    return sorted(path for path in root.rglob("*.yaml") if _file_ocdid(path) == ocdid)
 
 
 class YamlManager:
